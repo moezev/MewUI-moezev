@@ -36,6 +36,9 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
     /// <summary>The debounce delay before source changes parse on a worker thread; zero parses synchronously.</summary>
     public static readonly MewProperty<TimeSpan> ParseDelayProperty = MewProperty<TimeSpan>.Register<MarkdownPresenter>(
         nameof(ParseDelay), TimeSpan.Zero);
+    /// <summary>Whether changing the document preserves the current vertical scroll offset instead of resetting to the top.</summary>
+    public static readonly MewProperty<bool> PreserveScrollOnDocumentChangeProperty = MewProperty<bool>.Register<MarkdownPresenter>(
+        nameof(PreserveScrollOnDocumentChange), false);
 
     private readonly bool _scrollable;
     private ScrollViewer? _scroll;
@@ -45,6 +48,10 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
     private MarkdownRenderContext? _context;
     private readonly Dictionary<string, FrameworkElement> _anchors = new(StringComparer.OrdinalIgnoreCase);
     private (int Index, double Within)? _carriedAnchor;
+    private double? _pendingVerticalOffset;
+    private bool _suppressScrollChanged;
+    private bool _suppressedScrollChanged;
+    private bool _scrollChangedForwarded;
     private CancellationTokenSource? _parseCancellation;
     private int _parseRevision;
     private bool _parsePending;
@@ -75,15 +82,94 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
     public MarkdownRenderers? Renderers { get => GetValue(RenderersProperty); set => SetValue(RenderersProperty, value); }
     /// <summary>Gets or sets the debounce delay after which source changes parse on a worker thread; zero parses synchronously on the UI thread.</summary>
     public TimeSpan ParseDelay { get => GetValue(ParseDelayProperty); set => SetValue(ParseDelayProperty, value < TimeSpan.Zero ? TimeSpan.Zero : value); }
+    /// <summary>Gets or sets whether changing the document preserves the current vertical scroll offset instead of resetting to the top.</summary>
+    public bool PreserveScrollOnDocumentChange { get => GetValue(PreserveScrollOnDocumentChangeProperty); set => SetValue(PreserveScrollOnDocumentChangeProperty, value); }
+    /// <summary>Gets or sets the vertical scroll offset of the owned viewport in DIPs; values are clamped to at least 0.</summary>
+    public double VerticalOffset
+    {
+        get => _pendingVerticalOffset ?? _scroll?.VerticalOffset ?? 0;
+        set
+        {
+            if (!_scrollable)
+            {
+                return;
+            }
+            double clamped = double.IsNaN(value) || double.IsInfinity(value) || value <= 0 ? 0 : value;
+            if (_scroll != null && _scroll.ViewportHeight > 0)
+            {
+                _pendingVerticalOffset = null;
+                _scroll.SetScrollOffsets(_scroll.HorizontalOffset, clamped);
+            }
+            else
+            {
+                _pendingVerticalOffset = clamped;
+                if (_blocks == null)
+                {
+                    InvalidateMeasure();
+                }
+                else
+                {
+                    InvalidateArrange();
+                }
+            }
+        }
+    }
+    /// <summary>Gets the total scrollable content height of the owned viewport in DIPs, or 0 when there is no viewport.</summary>
+    public double ExtentHeight => _scroll?.ExtentHeight ?? 0;
+    /// <summary>Gets the visible viewport height of the owned scroll viewer in DIPs, or 0 when there is no viewport.</summary>
+    public double ViewportHeight => _scroll?.ViewportHeight ?? 0;
+    /// <summary>Gets the headings of the active parsed document in document order.</summary>
+    public IReadOnlyList<MarkdownHeading> Headings
+    {
+        get
+        {
+            if (_disposed)
+            {
+                return [];
+            }
+            ParsedMarkdown? document = _parsePending ? _document : Document;
+            return document?.Headings ?? [];
+        }
+    }
     /// <summary>Occurs when a link is activated, for the host to handle; no external navigation occurs automatically.</summary>
     public event Action<MarkdownLinkRequestedEventArgs>? LinkRequested;
     /// <summary>Occurs when a background parse fails; the previous document stays displayed.</summary>
     public event Action<Exception>? ParseFailed;
+    /// <summary>Occurs when the owned viewport's scroll offset, extent, or viewport size changes.</summary>
+    public event Action? ScrollChanged;
+    /// <summary>Occurs when a parsed document becomes active.</summary>
+    public event Action? DocumentParsed;
 
-    internal ParsedMarkdown Document => _document ??= MarkdownParser.ParseDocument(Markdown, Options, GetMappingProfile());
+    internal ParsedMarkdown Document => EnsureDocument(raiseEvent: true);
     internal Element? DocumentRoot => _scroll ?? (Element?)_blocks;
     internal MarkdownBlockHost? BlockHost => _host;
     internal bool IsParsePending => _parsePending;
+
+    private ParsedMarkdown EnsureDocument(bool raiseEvent)
+    {
+        if (_document != null)
+        {
+            return _document;
+        }
+        ParsedMarkdown parsed = MarkdownParser.ParseDocument(Markdown, Options, GetMappingProfile());
+        _document = parsed;
+        if (raiseEvent && !_disposed)
+        {
+            DocumentParsed?.Invoke();
+        }
+        return _document ?? parsed;
+    }
+
+    private void OnScrollViewerScrollChanged()
+    {
+        if (_suppressScrollChanged)
+        {
+            _suppressedScrollChanged = true;
+            return;
+        }
+        _scrollChangedForwarded = true;
+        ScrollChanged?.Invoke();
+    }
 
     private void InvalidateDocument(bool parse)
     {
@@ -98,8 +184,20 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
             CancelBackgroundParse();
             _document = null;
             ClearSelectionState();
-            // A different document starts at the top; re-rendering the same one keeps its position.
-            _scroll?.SetScrollOffsets(0, 0);
+            if (PreserveScrollOnDocumentChange)
+            {
+                if (_scroll != null && _scroll.ViewportHeight > 0)
+                {
+                    double offset = _scroll.VerticalOffset;
+                    _pendingVerticalOffset = offset > 0 ? offset : null;
+                }
+            }
+            else
+            {
+                // A different document starts at the top; re-rendering the same one keeps its position.
+                _pendingVerticalOffset = null;
+                _scroll?.SetScrollOffsets(0, 0);
+            }
             _carriedAnchor = null;
         }
         else if (_host != null && _scroll != null)
@@ -193,9 +291,26 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
         }
         _document = parsed;
         ClearSelectionState();
-        _scroll?.SetScrollOffsets(0, 0);
+        if (PreserveScrollOnDocumentChange)
+        {
+            if (_scroll != null && _scroll.ViewportHeight > 0)
+            {
+                double offset = _scroll.VerticalOffset;
+                _pendingVerticalOffset = offset > 0 ? offset : null;
+            }
+        }
+        else
+        {
+            _pendingVerticalOffset = null;
+            _scroll?.SetScrollOffsets(0, 0);
+        }
+        _carriedAnchor = null;
         ClearBlocks();
         InvalidateMeasure();
+        if (parsed != null && !_disposed)
+        {
+            DocumentParsed?.Invoke();
+        }
     }
 
     private void ClearBlocks()
@@ -239,7 +354,17 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
         {
             return;
         }
-        ParsedMarkdown? document = _parsePending ? _document : Document;
+        bool newlyParsed = false;
+        ParsedMarkdown? document;
+        if (_parsePending)
+        {
+            document = _document;
+        }
+        else
+        {
+            newlyParsed = _document == null;
+            document = EnsureDocument(raiseEvent: false);
+        }
         if (document == null)
         {
             return;
@@ -251,6 +376,7 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
             {
                 _scroll = new ScrollViewer();
                 _scroll.SetBinding(PaddingProperty, this, PaddingProperty);
+                _scroll.ScrollChanged += OnScrollViewerScrollChanged;
                 AttachChild(_scroll);
             }
             _host = new MarkdownBlockHost(document.Blocks, MarkdownTheme.BlockSpacing, RenderBlock);
@@ -259,6 +385,10 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
                 _host.SetInitialAnchor(carriedIndex, carriedWithin);
                 _carriedAnchor = null;
             }
+            else if (_pendingVerticalOffset is double pendingOffset)
+            {
+                _host.SetInitialOffset(pendingOffset);
+            }
             _blocks = _host;
             _scroll.Content = _blocks;
         }
@@ -266,6 +396,10 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
         {
             _blocks = RenderBlocks(document.Blocks);
             AttachChild(_blocks);
+        }
+        if (newlyParsed && !_disposed)
+        {
+            DocumentParsed?.Invoke();
         }
     }
 
@@ -712,20 +846,22 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
     }
 
     /// <summary>Scrolls the owned viewport to a heading anchor; returns false when the anchor is unknown or there is no viewport.</summary>
-    internal bool NavigateToAnchor(string anchor)
+    public bool NavigateToAnchor(string anchor)
     {
-        if (_scroll == null)
+        if (string.IsNullOrEmpty(anchor) || _scroll == null)
         {
             return false;
         }
         if (_anchors.TryGetValue(anchor, out var target) && IsAttached(target))
         {
+            _pendingVerticalOffset = null;
             _scroll.SetScrollOffsets(0, _scroll.VerticalOffset + target.Bounds.Y - _scroll.Bounds.Y);
             return true;
         }
         if (_host != null && _document != null && _document.AnchorBlocks.TryGetValue(anchor, out int blockIndex))
         {
             // The heading is not realized yet: land on its top-level block; the host lands it over the next layout passes.
+            _pendingVerticalOffset = null;
             _host.RequestScrollToBlock(blockIndex);
             return true;
         }
@@ -747,7 +883,43 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
 
     protected override void ArrangeContent(Rect bounds)
     {
-        DocumentRoot?.Arrange(_scrollable ? bounds : bounds.Deflate(Padding));
+        if (_scrollable && _scroll != null && _pendingVerticalOffset is double pendingOffset)
+        {
+            _suppressScrollChanged = true;
+            _suppressedScrollChanged = false;
+            try
+            {
+                _scroll.Arrange(bounds);
+            }
+            finally
+            {
+                _suppressScrollChanged = false;
+            }
+
+            if (_scroll.ViewportHeight > 0)
+            {
+                _pendingVerticalOffset = null;
+                double before = _scroll.VerticalOffset;
+                _scrollChangedForwarded = false;
+                _scroll.SetScrollOffsets(_scroll.HorizontalOffset, pendingOffset);
+                if (!before.Equals(_scroll.VerticalOffset))
+                {
+                    _scroll.Arrange(bounds);
+                }
+                else if (_suppressedScrollChanged && !_scrollChangedForwarded)
+                {
+                    ScrollChanged?.Invoke();
+                }
+            }
+            else if (_suppressedScrollChanged)
+            {
+                ScrollChanged?.Invoke();
+            }
+        }
+        else
+        {
+            DocumentRoot?.Arrange(_scrollable ? bounds : bounds.Deflate(Padding));
+        }
         FlushPendingLinkFocus();
     }
 
@@ -761,12 +933,17 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
         ClearBlocks();
         if (_scroll != null)
         {
+            _scroll.ScrollChanged -= OnScrollViewerScrollChanged;
             DetachChild(_scroll);
             _scroll.Dispose();
             _scroll = null;
         }
         _document = null;
+        _pendingVerticalOffset = null;
         LinkRequested = null;
+        ParseFailed = null;
+        ScrollChanged = null;
+        DocumentParsed = null;
         Copying = null;
         base.OnDispose();
     }

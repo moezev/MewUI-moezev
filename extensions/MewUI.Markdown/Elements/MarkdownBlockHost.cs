@@ -40,6 +40,7 @@ internal sealed class MarkdownBlockHost : Control, IVisualTreeHost, ILogicalTree
     private bool _disposing;
     private int _correctionCount;
     private (int Index, double Within)? _initialAnchor;
+    private double? _initialOffset;
     private int _pendingTarget = -1;
     // Per-kind running averages: a heading and a table differ too much for one global estimate.
     private readonly double[] _kindSum = new double[Enum.GetValues<MarkdownBlockKind>().Length];
@@ -108,12 +109,23 @@ internal sealed class MarkdownBlockHost : Control, IVisualTreeHost, ILogicalTree
         _initialAnchor = (Math.Clamp(index, 0, Math.Max(0, _blocks.Count - 1)), Math.Max(0, within));
     }
 
+    /// <summary>Hints the initial vertical offset for the first measure pass so realization starts near the target viewport.</summary>
+    internal void SetInitialOffset(double offset)
+    {
+        _initialOffset = Math.Max(0, offset);
+    }
+
     protected override Size MeasureContent(Size availableSize)
     {
         double width = double.IsFinite(availableSize.Width) ? Math.Max(0, availableSize.Width) : 1_000_000;
         ScrollViewer? scroll = Parent as ScrollViewer;
         var (offset, viewportHeight) = GetViewport(availableSize.Height);
         EnsurePrefix();
+        if (_initialOffset is double initialOffset)
+        {
+            _initialOffset = null;
+            offset = Math.Clamp(initialOffset, 0, Math.Max(0, Extent - viewportHeight));
+        }
         int anchorIndex;
         double anchorWithin;
         // Only a block whose height was already measured has a position the reader has seen; a

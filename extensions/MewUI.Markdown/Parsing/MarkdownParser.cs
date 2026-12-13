@@ -79,13 +79,14 @@ internal sealed record MarkdownTextUnit(MarkdownBlock Block, string Text, string
 internal sealed class ParsedMarkdown
 {
     internal ParsedMarkdown(IReadOnlyList<MarkdownBlock> blocks, string source, MarkdownOptions options,
-        MarkdownMappingProfile mappingProfile, HashSet<string> anchors)
+        MarkdownMappingProfile mappingProfile, HashSet<string> anchors, IReadOnlyList<MarkdownHeading> headings)
     {
         Blocks = blocks;
         Source = source;
         Options = options;
         MappingProfile = mappingProfile;
         Anchors = anchors;
+        Headings = headings;
         Dictionary<string, int> anchorBlocks = new(StringComparer.OrdinalIgnoreCase);
         List<MarkdownTextUnit> units = [];
         Dictionary<MarkdownBlock, int> unitIndex = new(ReferenceEqualityComparer.Instance);
@@ -106,6 +107,8 @@ internal sealed class ParsedMarkdown
     public MarkdownOptions Options { get; }
     public MarkdownMappingProfile MappingProfile { get; }
     public HashSet<string> Anchors { get; }
+    /// <summary>Headings in document order.</summary>
+    public IReadOnlyList<MarkdownHeading> Headings { get; }
     /// <summary>Maps each anchor to the index of the top-level block containing it.</summary>
     public IReadOnlyDictionary<string, int> AnchorBlocks { get; }
     /// <summary>Selectable text blocks in document order; selection anchors and copied text address these.</summary>
@@ -211,8 +214,9 @@ internal static class MarkdownParser
         MarkdownPipeline pipeline = _pipelines.GetValue(options, static value => BuildPipeline(value));
         MarkdownDocument document = global::Markdig.Markdown.Parse(markdown, pipeline);
         HashSet<string> anchors = new(StringComparer.Ordinal);
-        List<MarkdownBlock> blocks = MapChildren(document, markdown, options, mappingProfile, anchors);
-        return new ParsedMarkdown(blocks, markdown, options, mappingProfile, anchors);
+        List<MarkdownHeading> headings = [];
+        List<MarkdownBlock> blocks = MapChildren(document, markdown, options, mappingProfile, anchors, headings: headings);
+        return new ParsedMarkdown(blocks, markdown, options, mappingProfile, anchors, headings.Count == 0 ? [] : headings.AsReadOnly());
     }
 
     private static MarkdownPipeline BuildPipeline(MarkdownOptions options)
@@ -266,9 +270,10 @@ internal static class MarkdownParser
     }
 
     private static MarkdownBlock? MapBlock(Block block, string source, MarkdownOptions options,
-        MarkdownMappingProfile mappingProfile, HashSet<string> anchors, TextAlignment alignment = TextAlignment.Left)
+        MarkdownMappingProfile mappingProfile, HashSet<string> anchors, TextAlignment alignment = TextAlignment.Left,
+        List<MarkdownHeading>? headings = null)
     {
-        MarkdownBlock? mapped = MapBlockCore(block, source, options, mappingProfile, anchors, alignment);
+        MarkdownBlock? mapped = MapBlockCore(block, source, options, mappingProfile, anchors, alignment, headings);
         if (mapped is not null)
         {
             mapped.Node = block;
@@ -277,12 +282,16 @@ internal static class MarkdownParser
     }
 
     private static MarkdownBlock? MapBlockCore(Block block, string source, MarkdownOptions options,
-        MarkdownMappingProfile mappingProfile, HashSet<string> anchors, TextAlignment alignment)
+        MarkdownMappingProfile mappingProfile, HashSet<string> anchors, TextAlignment alignment,
+        List<MarkdownHeading>? headings)
     {
         switch (block)
         {
             case HeadingBlock heading:
                 IReadOnlyList<MarkdownSpan> headingSpans = Flatten(heading.Inline, source, options, mappingProfile);
+                string headingText = string.Concat(headingSpans.Select(static span => span.Text));
+                string anchor = GetAnchor(headingText, anchors);
+                headings?.Add(new MarkdownHeading(headingText, heading.Level, anchor, GetStart(heading)));
                 return new MarkdownBlock
                 {
                     Kind = MarkdownBlockKind.Heading,
@@ -291,16 +300,16 @@ internal static class MarkdownParser
                     Alignment = alignment,
                     Spans = headingSpans,
                     Aliases = GetInlineAnchors(headingSpans),
-                    Anchor = GetAnchor(heading, source, options, mappingProfile, anchors)
+                    Anchor = anchor
                 };
             case QuoteBlock quote:
                 return new MarkdownBlock
                 {
                     Kind = MarkdownBlockKind.Quote,
-                    Children = MapChildren(quote, source, options, mappingProfile, anchors)
+                    Children = MapChildren(quote, source, options, mappingProfile, anchors, headings: headings)
                 };
             case ListBlock list:
-                IReadOnlyList<MarkdownBlock> listChildren = MapChildren(list, source, options, mappingProfile, anchors);
+                IReadOnlyList<MarkdownBlock> listChildren = MapChildren(list, source, options, mappingProfile, anchors, headings: headings);
                 string orderedStartText = list.OrderedStart ?? string.Empty;
                 int orderedStartValue = int.TryParse(orderedStartText, out int parsedOrderedStart) ? parsedOrderedStart : 0;
                 if (list.IsOrdered)
@@ -342,7 +351,7 @@ internal static class MarkdownParser
                     Kind = MarkdownBlockKind.ListItem,
                     Level = itemOrder,
                     Marker = item.SourceBullet.ToString(),
-                    Children = MapChildren(item, source, options, mappingProfile, anchors)
+                    Children = MapChildren(item, source, options, mappingProfile, anchors, headings: headings)
                 };
             case FencedCodeBlock fenced:
                 return CreateCodeBlock(fenced, source, fenced.Info);
@@ -351,32 +360,32 @@ internal static class MarkdownParser
             case ThematicBreakBlock:
                 return new MarkdownBlock { Kind = MarkdownBlockKind.Rule };
             case Table table:
-                return MapTable(table, source, options, mappingProfile, anchors);
+                return MapTable(table, source, options, mappingProfile, anchors, headings);
             case TableRow row:
                 return new MarkdownBlock
                 {
                     Kind = MarkdownBlockKind.TableRow,
                     Header = row.IsHeader,
-                    Children = MapChildren(row, source, options, mappingProfile, anchors)
+                    Children = MapChildren(row, source, options, mappingProfile, anchors, headings: headings)
                 };
             case TableCell cell:
                 return new MarkdownBlock
                 {
                     Kind = MarkdownBlockKind.TableCell,
-                    Children = MapChildren(cell, source, options, mappingProfile, anchors, alignment),
+                    Children = MapChildren(cell, source, options, mappingProfile, anchors, alignment, headings),
                     Alignment = alignment
                 };
             case DefinitionList definitionList:
                 return new MarkdownBlock
                 {
                     Kind = MarkdownBlockKind.DefinitionList,
-                    Children = MapChildren(definitionList, source, options, mappingProfile, anchors)
+                    Children = MapChildren(definitionList, source, options, mappingProfile, anchors, headings: headings)
                 };
             case DefinitionItem definitionItem:
                 return new MarkdownBlock
                 {
                     Kind = MarkdownBlockKind.DefinitionItem,
-                    Children = MapChildren(definitionItem, source, options, mappingProfile, anchors)
+                    Children = MapChildren(definitionItem, source, options, mappingProfile, anchors, headings: headings)
                 };
             case DefinitionTerm definitionTerm:
                 IReadOnlyList<MarkdownSpan> termSpans = Flatten(definitionTerm.Inline, source, options, mappingProfile);
@@ -390,7 +399,7 @@ internal static class MarkdownParser
                 return new MarkdownBlock
                 {
                     Kind = MarkdownBlockKind.FootnoteGroup,
-                    Children = MapChildren(footnoteGroup, source, options, mappingProfile, anchors)
+                    Children = MapChildren(footnoteGroup, source, options, mappingProfile, anchors, headings: headings)
                 };
             case Footnote footnote:
                 return new MarkdownBlock
@@ -398,7 +407,7 @@ internal static class MarkdownParser
                     Kind = MarkdownBlockKind.ListItem,
                     Marker = $"{footnote.Order}.",
                     Anchor = $"fn:{footnote.Order}",
-                    Children = MapChildren(footnote, source, options, mappingProfile, anchors)
+                    Children = MapChildren(footnote, source, options, mappingProfile, anchors, headings: headings)
                 };
             case LinkReferenceDefinitionGroup:
                 return null;
@@ -443,7 +452,7 @@ internal static class MarkdownParser
                 return new MarkdownBlock
                 {
                     Kind = MarkdownBlockKind.Group,
-                    Children = MapChildren(container, source, options, mappingProfile, anchors)
+                    Children = MapChildren(container, source, options, mappingProfile, anchors, headings: headings)
                 };
             default:
                 return new MarkdownBlock
@@ -466,12 +475,13 @@ internal static class MarkdownParser
     }
 
     internal static List<MarkdownBlock> MapChildren(ContainerBlock container, string source, MarkdownOptions options,
-        MarkdownMappingProfile mappingProfile, HashSet<string> anchors, TextAlignment alignment = TextAlignment.Left)
+        MarkdownMappingProfile mappingProfile, HashSet<string> anchors, TextAlignment alignment = TextAlignment.Left,
+        List<MarkdownHeading>? headings = null)
     {
         List<MarkdownBlock> children = [];
         foreach (Block child in container)
         {
-            MarkdownBlock? mapped = MapBlock(child, source, options, mappingProfile, anchors, alignment);
+            MarkdownBlock? mapped = MapBlock(child, source, options, mappingProfile, anchors, alignment, headings);
             if (mapped is not null)
             {
                 children.Add(mapped);
@@ -482,14 +492,14 @@ internal static class MarkdownParser
     }
 
     private static MarkdownBlock MapTable(Table table, string source, MarkdownOptions options,
-        MarkdownMappingProfile mappingProfile, HashSet<string> anchors)
+        MarkdownMappingProfile mappingProfile, HashSet<string> anchors, List<MarkdownHeading>? headings)
     {
         List<MarkdownBlock> rows = [];
         foreach (Block child in table)
         {
             if (child is not TableRow row)
             {
-                MarkdownBlock? mappedChild = MapBlock(child, source, options, mappingProfile, anchors);
+                MarkdownBlock? mappedChild = MapBlock(child, source, options, mappingProfile, anchors, headings: headings);
                 if (mappedChild is not null)
                 {
                     rows.Add(mappedChild);
@@ -503,7 +513,7 @@ internal static class MarkdownParser
                 if (rowChild is TableCell cell)
                 {
                     TextAlignment alignment = GetTableAlignment(table, cells.Count);
-                    MarkdownBlock? mappedCell = MapBlock(cell, source, options, mappingProfile, anchors, alignment);
+                    MarkdownBlock? mappedCell = MapBlock(cell, source, options, mappingProfile, anchors, alignment, headings);
                     if (mappedCell is not null)
                     {
                         cells.Add(mappedCell);
@@ -583,11 +593,8 @@ internal static class MarkdownParser
         return block.Lines.ToString();
     }
 
-    private static string? GetAnchor(HeadingBlock heading, string source, MarkdownOptions options,
-        MarkdownMappingProfile mappingProfile, HashSet<string> anchors)
+    private static string GetAnchor(string text, HashSet<string> anchors)
     {
-        IReadOnlyList<MarkdownSpan> spans = Flatten(heading.Inline, source, options, mappingProfile);
-        string text = string.Concat(spans.Select(static span => span.Text));
         StringBuilder slugBuilder = new();
         bool pendingSeparator = false;
         foreach (char character in text.Normalize(NormalizationForm.FormKC).ToLowerInvariant())
