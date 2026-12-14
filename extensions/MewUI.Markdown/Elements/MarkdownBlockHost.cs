@@ -64,9 +64,9 @@ internal sealed class MarkdownBlockHost : Control, IVisualTreeHost, ILogicalTree
     /// <summary>Number of scroll offset corrections applied so far; exposed for tests.</summary>
     internal int CorrectionCount => _correctionCount;
 
-    internal FrameworkElement? GetRealized(int index) => _realized[index];
+    internal FrameworkElement? GetRealized(int index) => (uint)index < (uint)_realized.Length ? _realized[index] : null;
 
-    internal bool IsMeasured(int index) => !double.IsNaN(_heights[index]);
+    internal bool IsMeasured(int index) => (uint)index < (uint)_heights.Length && !double.IsNaN(_heights[index]);
 
     /// <summary>Returns the block's top in content coordinates, measuring only that block so its own height is exact.</summary>
     internal double GetBlockTop(int index)
@@ -85,9 +85,13 @@ internal sealed class MarkdownBlockHost : Control, IVisualTreeHost, ILogicalTree
         return _prefix[index];
     }
 
-    /// <summary>Returns the index of the block containing the content offset.</summary>
+    /// <summary>Returns the index of the block containing the content offset, or -1 when there are no blocks.</summary>
     internal int IndexAt(double offset)
     {
+        if (_blocks.Count == 0)
+        {
+            return -1;
+        }
         EnsurePrefix();
         return FindIndexByY(offset);
     }
@@ -106,18 +110,37 @@ internal sealed class MarkdownBlockHost : Control, IVisualTreeHost, ILogicalTree
     /// <summary>Carries the block at the viewport top over from a previous host so a rebuild keeps the reader's place.</summary>
     internal void SetInitialAnchor(int index, double within)
     {
-        _initialAnchor = (Math.Clamp(index, 0, Math.Max(0, _blocks.Count - 1)), Math.Max(0, within));
+        if (_blocks.Count == 0)
+        {
+            return;
+        }
+        _initialAnchor = (Math.Clamp(index, 0, _blocks.Count - 1), Math.Max(0, within));
     }
 
     /// <summary>Hints the initial vertical offset for the first measure pass so realization starts near the target viewport.</summary>
     internal void SetInitialOffset(double offset)
     {
+        if (_blocks.Count == 0)
+        {
+            return;
+        }
         _initialOffset = Math.Max(0, offset);
     }
 
     protected override Size MeasureContent(Size availableSize)
     {
         double width = double.IsFinite(availableSize.Width) ? Math.Max(0, availableSize.Width) : 1_000_000;
+        if (_blocks.Count == 0)
+        {
+            _width = width;
+            _initialAnchor = null;
+            _initialOffset = null;
+            _pendingTarget = -1;
+            _pendingRealize = false;
+            _anchorRetry = false;
+            EnsurePrefix();
+            return Size.Empty;
+        }
         ScrollViewer? scroll = Parent as ScrollViewer;
         var (offset, viewportHeight) = GetViewport(availableSize.Height);
         EnsurePrefix();
@@ -217,7 +240,7 @@ internal sealed class MarkdownBlockHost : Control, IVisualTreeHost, ILogicalTree
 
     protected override void ArrangeContent(Rect bounds)
     {
-        if (double.IsNaN(_width))
+        if (double.IsNaN(_width) || _blocks.Count == 0)
         {
             return;
         }
@@ -240,7 +263,7 @@ internal sealed class MarkdownBlockHost : Control, IVisualTreeHost, ILogicalTree
             _pendingRealize = true;
             InvalidateMeasure();
         }
-        if (_blocks.Count > 0 && !_pendingRealize)
+        if (!_pendingRealize)
         {
             // The window measure keeps, not just the viewport: a block measured before it scrolls in can anchor the
             // correction when the blocks above it get their real heights.
@@ -440,13 +463,13 @@ internal sealed class MarkdownBlockHost : Control, IVisualTreeHost, ILogicalTree
         _prefixValid = true;
     }
 
-    // Largest index whose top is at or above the content offset.
+    // Largest index whose top is at or above the content offset, or -1 when there are no blocks.
     private int FindIndexByY(double offset)
     {
         int count = _blocks.Count;
         if (count == 0)
         {
-            return 0;
+            return -1;
         }
         if (double.IsPositiveInfinity(offset))
         {

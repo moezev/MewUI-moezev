@@ -356,6 +356,140 @@ public sealed class MarkdownViewerHooksTests
         Assert.IsGreaterThanOrEqualTo(1, scrolled);
     }
 
+    [TestMethod]
+    public void EmptyDocumentMeasuresArrangesAndHandlesBlockHostQueriesSafely()
+    {
+        EnsureGdi();
+        int parsedCount = 0;
+        using var viewer = new MarkdownViewer { Markdown = string.Empty };
+        viewer.DocumentParsed += () => parsedCount++;
+        viewer.VerticalOffset = 50;
+
+        Layout(viewer);
+
+        Assert.AreEqual(1, parsedCount);
+        Assert.IsEmpty(viewer.Headings);
+        Assert.AreEqual(0, viewer.ExtentHeight);
+        Assert.AreEqual(0, viewer.VerticalOffset);
+        Assert.IsGreaterThan(0, viewer.ViewportHeight);
+        Assert.IsFalse(viewer.NavigateToAnchor("missing"));
+
+        MarkdownBlockHost host = viewer.BlockHost!;
+        Assert.AreEqual(0, host.BlockCount);
+        Assert.AreEqual(0, host.RealizedCount);
+        Assert.AreEqual(-1, host.IndexAt(0));
+        Assert.AreEqual(-1, host.IndexAt(120));
+        Assert.AreEqual(0, host.GetBlockTop(0));
+        Assert.AreEqual(0, host.GetBlockTop(5));
+        Assert.IsNull(host.GetRealized(0));
+        Assert.IsFalse(host.IsMeasured(0));
+
+        host.SetInitialAnchor(0, 12);
+        host.SetInitialOffset(40);
+        host.RequestScrollToBlock(0);
+        viewer.VerticalOffset = 40;
+        Layout(viewer);
+
+        Assert.AreEqual(0, viewer.ExtentHeight);
+        Assert.AreEqual(0, viewer.VerticalOffset);
+
+        // Theme change rebuilds an empty host without carrying an invalid anchor.
+        viewer.MarkdownTheme = new MarkdownTheme { BlockSpacing = viewer.MarkdownTheme.BlockSpacing + 2 };
+        Layout(viewer);
+        Assert.AreEqual(0, viewer.BlockHost!.BlockCount);
+        Assert.AreEqual(0, viewer.ExtentHeight);
+        Assert.AreEqual(0, viewer.VerticalOffset);
+
+        // Whitespace-only content also parses to zero blocks and lays out cleanly.
+        viewer.Markdown = "   \n\n\t ";
+        Layout(viewer);
+        Assert.AreEqual(2, parsedCount);
+        Assert.AreEqual(0, viewer.BlockHost!.BlockCount);
+        Assert.AreEqual(0, viewer.ExtentHeight);
+        Assert.AreEqual(0, viewer.VerticalOffset);
+
+        // Populating an empty viewer renders content normally.
+        viewer.Markdown = TALL_DOCUMENT;
+        Layout(viewer);
+        Assert.AreEqual(3, parsedCount);
+        Assert.IsGreaterThan(0, viewer.BlockHost!.BlockCount);
+        Assert.IsGreaterThan(viewer.ViewportHeight, viewer.ExtentHeight);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ClearingNonEmptyDocumentToEmptyResetsExtentAndOffset(bool preserveScroll)
+    {
+        EnsureGdi();
+        using var viewer = new MarkdownViewer
+        {
+            Markdown = TALL_DOCUMENT,
+            PreserveScrollOnDocumentChange = preserveScroll
+        };
+
+        Layout(viewer);
+        viewer.VerticalOffset = 40;
+        Layout(viewer);
+        Assert.AreEqual(40, viewer.VerticalOffset, 0.5);
+        Assert.IsGreaterThan(viewer.ViewportHeight, viewer.ExtentHeight);
+        Assert.HasCount(1, viewer.Headings);
+
+        int parsedCount = 0;
+        int scrollChangedCount = 0;
+        viewer.DocumentParsed += () => parsedCount++;
+        viewer.ScrollChanged += () => scrollChangedCount++;
+
+        viewer.Markdown = string.Empty;
+        Layout(viewer);
+
+        Assert.AreEqual(1, parsedCount);
+        Assert.IsGreaterThanOrEqualTo(1, scrollChangedCount);
+        Assert.IsEmpty(viewer.Headings);
+        Assert.AreEqual(0, viewer.BlockHost!.BlockCount);
+        Assert.AreEqual(0, viewer.BlockHost.RealizedCount);
+        Assert.AreEqual(0, viewer.ExtentHeight);
+        Assert.AreEqual(0, viewer.VerticalOffset);
+
+        // Setting non-empty Markdown again after clearing starts cleanly at offset 0.
+        viewer.Markdown = TALL_DOCUMENT;
+        Layout(viewer);
+        Assert.AreEqual(2, parsedCount);
+        Assert.IsGreaterThan(0, viewer.BlockHost!.BlockCount);
+        Assert.IsGreaterThan(viewer.ViewportHeight, viewer.ExtentHeight);
+        Assert.AreEqual(0, viewer.VerticalOffset);
+    }
+
+    [TestMethod]
+    public void ClearingNonEmptyDocumentViaBackgroundParseWithPreserveScrollResetsCleanly()
+    {
+        EnsureGdi();
+        using var viewer = new MarkdownViewer
+        {
+            Markdown = TALL_DOCUMENT,
+            PreserveScrollOnDocumentChange = true,
+            ParseDelay = TimeSpan.FromMilliseconds(20)
+        };
+
+        Layout(viewer);
+        viewer.VerticalOffset = 40;
+        Layout(viewer);
+        Assert.AreEqual(40, viewer.VerticalOffset, 0.5);
+
+        int parsedCount = 0;
+        viewer.DocumentParsed += () => parsedCount++;
+
+        viewer.Markdown = string.Empty;
+        Assert.IsTrue(SpinWait.SpinUntil(() => !viewer.IsParsePending, TimeSpan.FromSeconds(5)));
+
+        Layout(viewer);
+        Assert.AreEqual(1, parsedCount);
+        Assert.IsEmpty(viewer.Headings);
+        Assert.AreEqual(0, viewer.BlockHost!.BlockCount);
+        Assert.AreEqual(0, viewer.ExtentHeight);
+        Assert.AreEqual(0, viewer.VerticalOffset);
+    }
+
     private static void Layout(MarkdownViewer viewer, double width = 240, double height = 80)
     {
         viewer.Measure(new Size(width, height));

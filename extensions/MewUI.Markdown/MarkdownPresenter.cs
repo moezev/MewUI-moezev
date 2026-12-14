@@ -202,9 +202,16 @@ public partial class MarkdownPresenter : Control, ISubtreeInvalidationHost, ILog
         }
         else if (_host != null && _scroll != null)
         {
-            // The rebuilt tree puts the same block back at the viewport top.
-            int index = _host.IndexAt(_scroll.VerticalOffset);
-            _carriedAnchor = (index, _scroll.VerticalOffset - _host.GetBlockTop(index));
+            if (_host.BlockCount > 0)
+            {
+                // The rebuilt tree puts the same block back at the viewport top.
+                int index = _host.IndexAt(_scroll.VerticalOffset);
+                _carriedAnchor = (index, _scroll.VerticalOffset - _host.GetBlockTop(index));
+            }
+            else
+            {
+                _carriedAnchor = null;
+            }
         }
         ClearBlocks();
         InvalidateMeasure();
